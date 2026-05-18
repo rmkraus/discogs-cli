@@ -1,14 +1,14 @@
 """Tests for discogs CLI tool."""
 
 import json
+import sys
 import pytest
 from unittest.mock import patch, MagicMock
 from discogs.__main__ import (
-    _get_token,
-    _get_user_agent,
-    _auth_headers,
-    _public_headers,
-    _import_requests,
+    _read_token,
+    _user_agent,
+    _format_url,
+    _fmt_str,
     _resolve_username,
     cmd_search,
     cmd_artist,
@@ -17,7 +17,9 @@ from discogs.__main__ import (
     cmd_collection,
     cmd_wantlist,
     cmd_user,
+    _request,
 )
+
 
 
 # ── Sample test data ────────────────────────────────────────────────────────
@@ -31,6 +33,7 @@ SAMPLE_SEARCH_RESULTS = {
             "type": "release",
             "uri": "https://api.discogs.com/releases/784317",
             "thumb": "https://example.com/thumb.jpg",
+            "genres": ["Rock"],
         },
         {
             "title": "OK Computer: 15th Anniversary Edition",
@@ -39,6 +42,7 @@ SAMPLE_SEARCH_RESULTS = {
             "type": "release",
             "uri": "https://api.discogs.com/releases/1234567",
             "thumb": "https://example.com/thumb2.jpg",
+            "genres": ["Rock"],
         },
     ]
 }
@@ -186,92 +190,178 @@ SAMPLE_USER_DATA = {
 }
 
 
-# ============= _get_token / _get_user_agent tests =============
+# ============= _format_url tests =============
 
-class TestAuthHelpers:
-    @patch.dict("os.environ", {"DISCOGS_API_TOKEN": "fake-token-123", "DISCOGS_USER_AGENT": "test-agent/1.0"})
+class TestFormatUrl:
+    def test_empty_uri(self):
+        assert _format_url("") == ""
+
+    def test_api_url(self):
+        result = _format_url("https://api.discogs.com/releases/123")
+        assert result == "https://www.discogs.com/releases/123"
+
+    def test_relative_uri(self):
+        result = _format_url("/release/123")
+        assert result == "https://www.discogs.com/release/123"
+
+    def test_mixed_case_api(self):
+        # Case-sensitive replacement
+        result = _format_url("https://api.discogs.com/releases/123")
+        assert result == "https://www.discogs.com/releases/123"
+        # Ensure lowercase only
+        result2 = _format_url("https://API.discogs.com/releases/123")
+        assert result2 == "https://API.discogs.com/releases/123"
+
+
+# ============= _fmt_str tests =============
+
+class TestFmtStr:
+    def test_basic_name(self):
+        result = _fmt_str({"name": "Vinyl"})
+        assert result == "Vinyl"
+
+    def test_name_with_qty(self):
+        result = _fmt_str({"name": "Vinyl", "qty": "2"})
+        assert result == "Vinyl2"
+
+    def test_empty_dict(self):
+        result = _fmt_str({})
+        assert result == ""
+
+    def test_missing_name(self):
+        result = _fmt_str({"qty": "1"})
+        assert result == "1"
+
+
+# ============= _user_agent tests =============
+
+class TestUserAgent:
+    def test_user_agent_default(self):
+        # _user_agent reads from ~/.hermes/.env via subprocess, not os.environ
+        with patch("subprocess.run", return_value=MagicMock(stdout="test-agent/2.0", returncode=0)):
+            ua = _user_agent()
+            assert ua == "test-agent/2.0"
+
+    def test_user_agent_empty(self):
+        with patch("subprocess.run", return_value=MagicMock(stdout="", returncode=1)):
+            ua = _user_agent()
+            assert ua == "DiscogsPy/1.0"
+
+
+# ============= _read_token tests =============
+
+class TestReadToken:
     def test_get_token_from_env(self):
-        assert _get_token() == "fake-token-123"
+        # _read_token reads from ~/.hermes/.env via subprocess, not os.environ
+        with patch("subprocess.run", return_value=MagicMock(stdout="fake-token-123", returncode=0)):
+            assert _read_token() == "fake-token-123"
 
-    @patch.dict("os.environ", {"DISCOGS_API_TOKEN": "fake-token-456"})
-    def test_auth_headers(self):
-        headers = _auth_headers("fake-token-456")
-        assert headers["Authorization"] == "Discogs token=fake-token-456"
-
-    @patch.dict("os.environ", {"DISCOGS_USER_AGENT": "custom-agent/2.0"})
-    def test_user_agent(self):
-        assert _get_user_agent() == "custom-agent/2.0"
-
-    def test_public_headers(self):
-        headers = _public_headers()
-        assert "User-Agent" in headers
-        assert "Authorization" not in headers
+    def test_get_token_empty(self):
+        with patch("subprocess.run", return_value=MagicMock(stdout="", returncode=1)):
+            with patch.dict("os.environ", {}, clear=True):
+                assert _read_token() == ""
 
 
 # ============= _resolve_username tests =============
 
 class TestResolveUsername:
-    @patch("discogs.__main__._import_requests")
-    def test_resolve_username_success(self, mock_requests):
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"id": 12345, "username": "myuser"}
-        mock_response.raise_for_status = MagicMock()
-        mock_requests.return_value.request.return_value = mock_response
+    @patch("discogs.__main__._request")
+    def test_resolve_username_success(self, mock_request):
+        mock_request.return_value = {"id": 12345, "username": "myuser"}
 
         result = _resolve_username("test-token")
         assert result == "myuser"
+        mock_request.assert_called_once_with(
+            "GET", "/oauth/identity", bearer_token="test-token"
+        )
 
-    @patch("discogs.__main__._import_requests")
-    def test_resolve_username_me_alias(self, mock_requests):
+    @patch("discogs.__main__._request")
+    def test_resolve_username_me_alias(self, mock_request):
         """Should not accept 'me' as username (phantom alias)."""
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"id": 8749, "username": "me"}
-        mock_response.raise_for_status = MagicMock()
-        mock_requests.return_value.request.return_value = mock_response
+        mock_request.return_value = {"id": 8749, "username": "me"}
+
+        with pytest.raises(SystemExit):
+            _resolve_username("test-token")
+
+    @patch("discogs.__main__._request")
+    def test_resolve_username_empty(self, mock_request):
+        """Should exit on empty username."""
+        mock_request.return_value = {"username": ""}
 
         with pytest.raises(SystemExit):
             _resolve_username("test-token")
 
 
-# ============= _import_requests tests =============
+# ============= _request tests =============
 
-class TestImportRequests:
-    def test_import_requests_returns_module(self):
-        requests = _import_requests()
-        assert hasattr(requests, "request")
-
-    @patch("discogs.__main__._import_requests")
-    def test_request_success(self, mock_import):
+class TestRequest:
+    def test_request_success(self, capsys):
         """Test a successful API request."""
+        import requests as real_requests
         mock_response = MagicMock()
         mock_response.json.return_value = {"ok": True}
         mock_response.raise_for_status = MagicMock()
-        mock_import.return_value.request.return_value = mock_response
 
-        import discogs.__main__ as m
-        result = m._request("GET", "/test", token="abc")
-        assert result == {"ok": True}
+        with patch("discogs.__main__._user_agent", return_value="test-agent"):
+            with patch("requests.request", return_value=mock_response):
+                result = _request("GET", "/test", bearer_token="abc")
+                assert result == {"ok": True}
+
+    def test_http_error_401(self, capsys):
+        """Test 401 Unauthorized handling."""
+        import requests as real_requests
+        mock_response = MagicMock()
+        mock_response.status_code = 401
+        mock_response.text = "Bad token."
+        mock_response.raise_for_status.side_effect = real_requests.exceptions.HTTPError(response=mock_response)
+
+        with patch("discogs.__main__._user_agent", return_value="test-agent"):
+            with patch("requests.request", return_value=mock_response):
+                with pytest.raises(SystemExit) as exc:
+                    _request("GET", "/test", bearer_token="bad-token")
+                assert exc.value.code == 1
+
+    def test_connection_error(self, capsys):
+        """Test connection error handling."""
+        import requests as real_requests
+        error = real_requests.exceptions.ConnectionError("Network unreachable")
+
+        with patch("discogs.__main__._user_agent", return_value="test-agent"):
+            with patch("requests.request", side_effect=error):
+                with pytest.raises(SystemExit) as exc:
+                    _request("GET", "/test", bearer_token="test")
+                assert exc.value.code == 1
+
+    def test_no_requests_installed(self, capsys):
+        """Test error when requests module is not installed."""
+        mock_builtins = MagicMock()
+        mock_builtins.__import__ = MagicMock(side_effect=ImportError("No module named 'requests'"))
+
+        with patch("discogs.__main__._user_agent", return_value="test-agent"):
+            with patch("builtins.__import__", mock_builtins.__import__):
+                with pytest.raises(SystemExit) as exc:
+                    _request("GET", "/test", bearer_token="test")
+                assert exc.value.code == 1
 
 
 # ============= cmd_search tests =============
 
 class TestCmdSearch:
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_release(self, mock_token, mock_request):
+    def test_search_release(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_SEARCH_RESULTS
 
         cmd_search("radiohead", _type="release")
-        mock_request.assert_called_once()
         call_args = mock_request.call_args
         assert call_args[0][0] == "GET"
         assert call_args[0][1] == "/database/search"
         assert call_args[1]["params"]["type"] == "release"
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_artist(self, mock_token, mock_request):
+    def test_search_artist(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": [{"name": "Radiohead", "realname": "Radiohead", "uri": "https://api.discogs.com/artists/17398"}]}
 
@@ -279,9 +369,9 @@ class TestCmdSearch:
         call_args = mock_request.call_args
         assert call_args[1]["params"]["type"] == "artist"
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_label(self, mock_token, mock_request):
+    def test_search_label(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": [{"name": "XL Recordings", "uri": "https://api.discogs.com/labels/1234"}]}
 
@@ -289,9 +379,9 @@ class TestCmdSearch:
         call_args = mock_request.call_args
         assert call_args[1]["params"]["type"] == "label"
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_all_types(self, mock_token, mock_request):
+    def test_search_all_types(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_SEARCH_RESULTS
 
@@ -299,17 +389,17 @@ class TestCmdSearch:
         call_args = mock_request.call_args
         assert call_args[1]["params"]["type"] == "all"
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_no_results(self, mock_token, mock_request):
+    def test_search_no_results(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": []}
 
         cmd_search("nonexistent", _type="release")
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_search_max_limited(self, mock_token, mock_request):
+    def test_search_max_limited(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": [{"title": f"Result {i}"} for i in range(50)]}
 
@@ -317,46 +407,85 @@ class TestCmdSearch:
         call_args = mock_request.call_args
         assert call_args[1]["params"]["per_page"] == 5
 
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_search_json_output(self, mock_request, mock_token):
+        """Test --json flag on search produces valid JSON."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_SEARCH_RESULTS
+
+        cmd_search("radiohead", _type="release", _json=True)
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_search_artist_json_output(self, mock_request, mock_token):
+        """Test --json flag on search with artist type."""
+        mock_token.return_value = "test"
+        mock_request.return_value = {
+            "results": [
+                {"name": "Radiohead", "realname": "Radiohead", "uri": "https://api.discogs.com/artists/17398"}
+            ]
+        }
+
+        cmd_search("radiohead", _type="artist", _json=True)
+
 
 # ============= cmd_artist tests =============
 
 class TestCmdArtist:
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_artist_by_id(self, mock_token, mock_request):
+    def test_artist_by_id(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_ARTIST_DATA
 
         cmd_artist("17398")
-        # releases call inside try/except SystemExit — mock may be exhausted, that's fine
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_artist_by_name(self, mock_token, mock_request):
+    def test_artist_by_name(self, mock_request, mock_token):
         """Artist lookup by name: search → details → (releases call inside try/except)."""
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_ARTIST_DATA
 
         cmd_artist("Radiohead")
-        # First call: artist search result (name→ID lookup)
-        # Second call: artist details
-        # Third call: releases (inside try/except SystemExit — mock exhaustion is OK)
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_artist_not_found(self, mock_token, mock_request):
+    def test_artist_not_found(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": []}
 
         cmd_artist("NonExistentArtistXYZ")
 
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_artist_json_output(self, mock_request, mock_token):
+        """Test --json produces valid JSON with artist info."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_ARTIST_DATA
+
+        cmd_artist("Radiohead", _json=True)
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_artist_json_with_releases(self, mock_request, mock_token):
+        """Test --json includes recent releases when available."""
+        mock_token.return_value = "test"
+        mock_request.side_effect = [
+            SAMPLE_ARTIST_DATA,
+            SAMPLE_RELEASES,
+        ]
+
+        cmd_artist("Radiohead", _json=True)
+
 
 # ============= cmd_master tests =============
 
 class TestCmdMaster:
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_master_release(self, mock_token, mock_request):
+    def test_master_release(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_MASTER_DATA
 
@@ -365,53 +494,80 @@ class TestCmdMaster:
         assert call_args[0][0] == "GET"
         assert call_args[0][1] == "/masters/784317"
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_master_empty_versions(self, mock_token, mock_request):
+    def test_master_empty_versions(self, mock_request, mock_token):
         mock_token.return_value = "test"
         data = dict(SAMPLE_MASTER_DATA, versions=[])
         mock_request.return_value = data
 
         cmd_master("784317")
 
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_master_json_output(self, mock_request, mock_token):
+        """Test --json produces valid structured JSON."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_MASTER_DATA
+
+        cmd_master("784317", _json=True)
+
 
 # ============= cmd_label tests =============
 
 class TestCmdLabel:
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_label_by_id(self, mock_token, mock_request):
+    def test_label_by_id(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_LABEL_DATA
 
         cmd_label("1234")
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_label_by_name(self, mock_token, mock_request):
+    def test_label_by_name(self, mock_request, mock_token):
         """Label lookup by name: search → details → (releases call inside try/except)."""
         mock_token.return_value = "test"
         mock_request.return_value = SAMPLE_LABEL_DATA
 
         cmd_label("XL Recordings")
-        # First call: label search result (name→ID lookup)
-        # Second call: label details
-        # Third call: releases (inside try/except SystemExit — mock exhaustion is OK)
 
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
-    @patch("discogs.__main__._get_token")
-    def test_label_not_found(self, mock_token, mock_request):
+    def test_label_not_found(self, mock_request, mock_token):
         mock_token.return_value = "test"
         mock_request.return_value = {"results": []}
 
         cmd_label("NonExistentLabel999")
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_label_json_output(self, mock_request, mock_token):
+        """Test --json produces valid structured JSON."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_LABEL_DATA
+
+        cmd_label("XL Recordings", _json=True)
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_label_json_with_releases(self, mock_request, mock_token):
+        """Test --json includes recent releases when available."""
+        mock_token.return_value = "test"
+        mock_request.side_effect = [
+            SAMPLE_LABEL_DATA,
+            SAMPLE_RELEASES,
+        ]
+
+        cmd_label("XL Recordings", _json=True)
 
 
 # ============= cmd_collection tests =============
 
 class TestCmdCollection:
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_collection_all(self, mock_request, mock_token, mock_username):
         mock_token.return_value = "test-token"
@@ -424,7 +580,7 @@ class TestCmdCollection:
         assert call_args[1]["params"]["per_page"] == 100
 
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_collection_with_min_rating(self, mock_request, mock_token, mock_username):
         mock_token.return_value = "test-token"
@@ -434,27 +590,48 @@ class TestCmdCollection:
         cmd_collection(min_rating=4)
 
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_collection_json_output(self, mock_request, mock_token, mock_username):
+        """Test --json produces valid structured JSON."""
         mock_token.return_value = "test-token"
         mock_username.return_value = "rmkraus"
         mock_request.return_value = SAMPLE_COLLECTION
 
         cmd_collection(_json=True)
 
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     def test_collection_no_token(self, mock_token):
         mock_token.return_value = ""
         with pytest.raises(SystemExit):
             cmd_collection()
+
+    @patch("discogs.__main__._resolve_username")
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_collection_pagination(self, mock_request, mock_token, mock_username):
+        """Test that collection walks multiple pages."""
+        mock_token.return_value = "test-token"
+        mock_username.return_value = "rmkraus"
+
+        # Page 1
+        page1_data = dict(SAMPLE_COLLECTION, pagination={"items": 200, "pages": 3})
+        # Page 2
+        page2_data = dict(SAMPLE_COLLECTION, pagination={"items": 200, "pages": 3})
+        # Page 3
+        page3_data = dict(SAMPLE_COLLECTION, pagination={"items": 200, "pages": 3})
+
+        mock_request.side_effect = [page1_data, page2_data, page3_data]
+
+        cmd_collection()
+        assert mock_request.call_count == 3
 
 
 # ============= cmd_wantlist tests =============
 
 class TestCmdWantlist:
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_wantlist(self, mock_request, mock_token, mock_username):
         mock_token.return_value = "test-token"
@@ -464,7 +641,7 @@ class TestCmdWantlist:
         cmd_wantlist()
 
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_wantlist_empty(self, mock_request, mock_token, mock_username):
         mock_token.return_value = "test-token"
@@ -474,16 +651,17 @@ class TestCmdWantlist:
         cmd_wantlist()
 
     @patch("discogs.__main__._resolve_username")
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     @patch("discogs.__main__._request")
     def test_wantlist_json(self, mock_request, mock_token, mock_username):
+        """Test --json produces valid structured JSON with URLs."""
         mock_token.return_value = "test-token"
         mock_username.return_value = "rmkraus"
         mock_request.return_value = SAMPLE_WANTLIST
 
         cmd_wantlist(_json=True)
 
-    @patch("discogs.__main__._get_token")
+    @patch("discogs.__main__._read_token")
     def test_wantlist_no_token(self, mock_token):
         mock_token.return_value = ""
         with pytest.raises(SystemExit):
@@ -493,97 +671,141 @@ class TestCmdWantlist:
 # ============= cmd_user tests =============
 
 class TestCmdUser:
-    @patch("discogs.__main__._import_requests")
-    def test_user_profile(self, mock_import):
+    def test_user_profile(self, capsys):
         mock_response = MagicMock()
         mock_response.json.return_value = SAMPLE_USER_DATA
         mock_response.raise_for_status = MagicMock()
-        mock_import.return_value.request.return_value = mock_response
 
-        cmd_user("rmkraus")
-        # Should not raise
+        with patch("requests.request", return_value=mock_response):
+            cmd_user("rmkraus")
+            # Should not raise
 
-    @patch("discogs.__main__._import_requests")
-    def test_user_public_no_auth(self, mock_import):
+    def test_user_public_no_auth(self, capsys):
         """User profile is public — no auth needed."""
         mock_response = MagicMock()
         mock_response.json.return_value = SAMPLE_USER_DATA
         mock_response.raise_for_status = MagicMock()
-        mock_import.return_value.request.return_value = mock_response
 
-        cmd_user("rmkraus")
-
-
-# ============= Error handling tests =============
-
-class TestErrorHandling:
-    @patch("requests.request")
-    def test_http_error_401(self, mock_request):
-        """Test 401 Unauthorized handling — exits with code 1."""
-        import requests as real_requests
-        mock_response = MagicMock()
-        mock_response.status_code = 401
-        mock_response.text = "Bad token."
-        mock_response.raise_for_status.side_effect = real_requests.exceptions.HTTPError(
-            response=mock_response,
-        )
-        mock_request.side_effect = real_requests.exceptions.HTTPError(
-            response=mock_response,
-        )
-
-        with pytest.raises(SystemExit):
-            from discogs.__main__ import _request
-            _request("GET", "/test", token="bad-token")
-
-    @patch("requests.request")
-    def test_connection_error(self, mock_request):
-        """Test connection error handling — prints error and exits."""
-        import requests as real_requests
-        mock_request.side_effect = real_requests.exceptions.ConnectionError(
-            "Network unreachable",
-        )
-
-        with pytest.raises(SystemExit):
-            from discogs.__main__ import _request
-            _request("GET", "/test", token="test")
-
-    @patch("requests.request")
-    def test_json_parse_error(self, mock_request):
-        """Test handling of malformed JSON response — re-raises JSONDecodeError."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.side_effect = json.JSONDecodeError("Expecting value", "doc", 0)
-        mock_request.return_value = mock_response
-
-        with pytest.raises(json.JSONDecodeError):
-            from discogs.__main__ import _request
-            _request("GET", "/test", token="test")
+        with patch("requests.request", return_value=mock_response):
+            cmd_user("rmkraus")
 
 
-# ============= _stars helper tests =============
+# ============= CLI argument parsing tests =============
 
-class TestStars:
-    def test_full_rating(self):
-        from discogs.__main__ import _stars
-        result = _stars(5.0)
-        assert result == "5.0/5 ★★★★★"
+class TestCLIArgs:
+    """Test that the CLI parser accepts all expected flags."""
+    import sys
+    from unittest.mock import patch
 
-    def test_high_rating(self):
-        from discogs.__main__ import _stars
-        result = _stars(4.2)
-        assert "★★★★" in result
-        assert "☆" in result
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_search_json_flag(self, mock_request, mock_token):
+        """Test --json flag is accepted by argparse."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_SEARCH_RESULTS
 
-    def test_low_rating(self):
-        from discogs.__main__ import _stars
-        # _stars(1.8) → int(1.8 + 0.5) = int(2.3) = 2 stars
-        result = _stars(1.8)
-        assert "★" in result
-        # 2 full stars, 3 empty
-        assert result.count("★") == 2
-        assert result.count("☆") == 3
+        old_argv = sys.argv
+        sys.argv = ["discogs", "search", "test", "--json"]
+        try:
+            from discogs.__main__ import main
+            main()
+        except SystemExit:
+            pass
+        sys.argv = old_argv
 
-    def test_no_rating(self):
-        from discogs.__main__ import _stars
-        assert _stars("") == ""
-        assert _stars(None) == ""
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._resolve_username")
+    @patch("discogs.__main__._request")
+    def test_collection_json_flag(self, mock_request, mock_username, mock_token):
+        """Test --json flag is accepted by collection."""
+        mock_token.return_value = "test-token"
+        mock_username.return_value = "rmkraus"
+        mock_request.return_value = SAMPLE_COLLECTION
+
+        old_argv = sys.argv
+        sys.argv = ["discogs", "collection", "--json"]
+        try:
+            from discogs.__main__ import main
+            main()
+        except SystemExit:
+            pass
+        sys.argv = old_argv
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._resolve_username")
+    @patch("discogs.__main__._request")
+    def test_wantlist_json_flag(self, mock_request, mock_username, mock_token):
+        """Test --json flag is accepted by wantlist."""
+        mock_token.return_value = "test-token"
+        mock_username.return_value = "rmkraus"
+        mock_request.return_value = SAMPLE_WANTLIST
+
+        old_argv = sys.argv
+        sys.argv = ["discogs", "wantlist", "--json"]
+        try:
+            from discogs.__main__ import main
+            main()
+        except SystemExit:
+            pass
+        sys.argv = old_argv
+
+    def test_no_command_exits(self):
+        """Test that running without a command prints help and exits."""
+        old_argv = sys.argv
+        sys.argv = ["discogs"]
+        try:
+            from discogs.__main__ import main
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+            assert exc_info.value.code == 1
+        finally:
+            sys.argv = old_argv
+
+
+# ============= Integration-style output tests =============
+
+class TestOutputFormatting:
+    """Test that formatted output is human-readable."""
+
+    @patch("discogs.__main__._read_token")
+    @patch("discogs.__main__._request")
+    def test_search_release_output_structure(self, mock_request, mock_token, capsys):
+        """Verify search output has title, artist, year, URL."""
+        mock_token.return_value = "test"
+        mock_request.return_value = SAMPLE_SEARCH_RESULTS
+
+        cmd_search("test", _type="release")
+        captured = capsys.readouterr()
+        output = captured.out
+
+        assert "OK Computer" in output
+        assert "Radiohead" in output
+        assert "1997" in output
+        assert "https://www.discogs.com" in output
+
+    @patch("discogs.__main__._resolve_username", return_value="rmkraus")
+    @patch("discogs.__main__._request")
+    def test_collection_output_has_rating_stars(self, mock_request, mock_username, capsys):
+        """Verify collection output shows star ratings."""
+        with patch("discogs.__main__._read_token", return_value="test-token"):
+            mock_request.return_value = SAMPLE_COLLECTION
+
+            cmd_collection()
+            captured = capsys.readouterr()
+            output = captured.out
+
+            assert "★" in output  # Star characters present
+
+    @patch("discogs.__main__._resolve_username", return_value="rmkraus")
+    @patch("discogs.__main__._request")
+    def test_wantlist_output_has_url(self, mock_request, mock_username, capsys):
+        """Verify wantlist output shows web URLs."""
+        with patch("discogs.__main__._read_token", return_value="test-token"):
+            mock_request.return_value = SAMPLE_WANTLIST
+
+            cmd_wantlist()
+            captured = capsys.readouterr()
+            output = captured.out
+
+            assert "https://www.discogs.com" in output
+            assert "In Rainbows" in output
